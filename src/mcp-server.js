@@ -1000,8 +1000,8 @@ ${"─".repeat(60)}
                 : ""
             }Bluepages API - Crypto Address ↔ Identity Lookup Service
 
-Bluepages links 6M+ cryptocurrency addresses (${SUPPORTED_CHAINS})
-to 4M+ social accounts (Twitter, Farcaster, GitHub, Discord,
+Bluepages links 7M+ cryptocurrency addresses (${SUPPORTED_CHAINS})
+to 5M+ social accounts (Twitter, Farcaster, GitHub, Discord,
 email, Telegram, Instagram, Reddit, LinkedIn, and more) and
 7K+ labeled wallets, across 30+ sources.
 
