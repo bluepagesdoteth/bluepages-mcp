@@ -68,9 +68,11 @@ const API_KEY = process.env.BLUEPAGES_API_KEY;
 const PRIVATE_KEY = process.env.PRIVATE_KEY;
 const RPC_URL = "https://mainnet.base.org";
 
-// Credit warning threshold
+// Credit warning thresholds. set_credit_alert moves the low one for this
+// session; the critical one is fixed.
 const LOW_CREDIT_WARNING = 1000;
 const CRITICAL_CREDIT_WARNING = 100;
+let customAlertThreshold = LOW_CREDIT_WARNING;
 
 // Authentication mode
 const AUTH_MODE = API_KEY ? "api-key" : PRIVATE_KEY ? "x402" : "none";
@@ -86,7 +88,8 @@ let lastKnownCredits = null;
 let serverInstance = null;
 
 /**
- * Send a notification to the client
+ * Send a notification to the client. The text goes inside `data`: the spec
+ * has no other field for it, and compliant clients strip unknown params.
  */
 async function sendNotification(level, message, data = {}) {
   if (serverInstance) {
@@ -96,8 +99,7 @@ async function sendNotification(level, message, data = {}) {
         params: {
           level, // "info", "warning", "error"
           logger: "bluepages",
-          message,
-          data,
+          data: { message, ...data },
         },
       });
     } catch (e) {
@@ -125,13 +127,13 @@ async function checkCreditsAndNotify(credits) {
         { credits, threshold: CRITICAL_CREDIT_WARNING },
       );
     } else if (
-      credits <= LOW_CREDIT_WARNING &&
-      lastKnownCredits > LOW_CREDIT_WARNING
+      credits <= customAlertThreshold &&
+      lastKnownCredits > customAlertThreshold
     ) {
       await sendNotification(
         "warning",
         `⚠️ Low credits: ${credits} remaining. Consider purchasing more.`,
-        { credits, threshold: LOW_CREDIT_WARNING },
+        { credits, threshold: customAlertThreshold },
       );
     }
   }
@@ -421,7 +423,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
     tools.push({
       name: "set_credit_alert",
       description:
-        "Set a custom threshold for low credit warnings. You'll receive a notification when credits drop below this level.",
+        "Set a custom threshold for low credit warnings. You'll receive a notification when credits drop to this level. Lasts until the MCP server restarts.",
       inputSchema: {
         type: "object",
         properties: {
@@ -468,9 +470,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
 
   return { tools };
 });
-
-// Custom alert threshold
-let customAlertThreshold = LOW_CREDIT_WARNING;
 
 // Handle tool calls
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
@@ -750,7 +749,16 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           );
         }
 
+        if (!Number.isFinite(args?.threshold) || args.threshold < 0) {
+          throw new Error("threshold must be a number of 0 or more");
+        }
+
         customAlertThreshold = args.threshold;
+
+        // Warnings fire when the balance crosses the threshold, so one that is
+        // already below it would otherwise stay silent.
+        const alreadyBelow =
+          lastKnownCredits !== null && lastKnownCredits <= customAlertThreshold;
 
         await sendNotification(
           "info",
@@ -762,7 +770,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           content: [
             {
               type: "text",
-              text: `✓ Credit alert threshold set to ${customAlertThreshold.toLocaleString()} credits.\nYou'll receive a warning when your balance drops below this level.`,
+              text: `✓ Credit alert threshold set to ${customAlertThreshold.toLocaleString()} credits.\n${
+                alreadyBelow
+                  ? `Your balance (${lastKnownCredits.toLocaleString()}) is already at or below this level, so the next warning comes after it has risen above it and dropped again.`
+                  : "You'll receive a warning when your balance drops to this level."
+              }`,
             },
           ],
         };

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { after, before, beforeEach, describe, it } from "node:test";
+import { after, afterEach, before, beforeEach, describe, it } from "node:test";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -407,10 +407,9 @@ describe("mcp server (api-key mode)", () => {
     assert.doesNotMatch(text, /SANCTIONED/);
   });
 
-  // NOTE: the server sends its human-readable `message` as a non-spec param
-  // on notifications/message; spec-compliant clients (incl. the SDK client)
-  // strip it, so only `level`, `logger`, and `data` are observable here. The
-  // text survives only where processBatchWithStreaming duplicates it in `data`.
+  // The human-readable text travels in `data.message`: the spec allows only
+  // `level`, `logger` and `data` on notifications/message, and compliant
+  // clients (incl. the SDK client used here) strip anything else.
   it("batch_check_streaming sends progress notifications and a summary", async () => {
     const result = await client.callTool({
       name: "batch_check_streaming",
@@ -424,7 +423,10 @@ describe("mcp server (api-key mode)", () => {
     // start → progress → per-item result → completion
     await waitFor(() => notifications.length >= 4);
     assert.equal(notifications.length, 4);
-    assert.deepEqual(notifications[0].data, { total: 2 });
+    assert.deepEqual(notifications[0].data, {
+      message: "Starting batch check of 2 addresses...",
+      total: 2,
+    });
     assert.match(
       notifications[1].data.message,
       /Processing batch 1\/1 \(2 addresses\)/,
@@ -434,6 +436,7 @@ describe("mcp server (api-key mode)", () => {
       `✓ Found: ${FOUND_ADDR} (twitter)`,
     );
     assert.deepEqual(notifications[3].data, {
+      message: "✓ Batch check complete: 1 found, 1 not found",
       found: 1,
       notFound: 1,
       total: 2,
@@ -460,15 +463,104 @@ describe("mcp server (api-key mode)", () => {
     );
     // The streamed item carries the parsed payload, sanctions included
     assert.equal(notifications[2].data.item.sanctions.length, 1);
-    assert.deepEqual(notifications[3].data, { found: 1, total: 2 });
+    assert.deepEqual(notifications[3].data, {
+      message: "✓ Data retrieval complete: found data for 1 addresses",
+      found: 1,
+      total: 2,
+    });
   });
 
-  it("set_credit_alert updates the warning threshold", async () => {
-    const result = await client.callTool({
-      name: "set_credit_alert",
-      arguments: { threshold: 500 },
+  describe("set_credit_alert", () => {
+    const setAlert = (threshold) =>
+      client.callTool({ name: "set_credit_alert", arguments: { threshold } });
+    const setBalance = async (credits) => {
+      api.credits = credits;
+      await client.callTool({ name: "check_credits", arguments: {} });
+    };
+
+    afterEach(async () => {
+      await setBalance(5000);
+      await setAlert(1000);
     });
-    assert.match(textOf(result), /✓ Credit alert threshold set to 500 credits/);
+
+    it("confirms the new threshold", async () => {
+      const result = await setAlert(500);
+      assert.match(
+        textOf(result),
+        /✓ Credit alert threshold set to 500 credits/,
+      );
+      assert.doesNotMatch(textOf(result), /already/);
+      await waitFor(() => notifications.length >= 1);
+      assert.deepEqual(notifications[0].data, {
+        message: "Credit alert threshold set to 500 credits",
+        threshold: 500,
+      });
+    });
+
+    it("warns at a threshold above the default", async () => {
+      await setAlert(3000);
+      notifications.length = 0;
+      await setBalance(2500);
+      await waitFor(() => notifications.length >= 1);
+      assert.equal(notifications[0].level, "warning");
+      assert.equal(notifications[0].data.credits, 2500);
+      assert.equal(notifications[0].data.threshold, 3000);
+
+      // the default no longer applies, so crossing 1000 stays quiet
+      notifications.length = 0;
+      await setBalance(900);
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(notifications.length, 0);
+    });
+
+    it("waits for a threshold below the default", async () => {
+      await setAlert(500);
+      notifications.length = 0;
+      await setBalance(900);
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(notifications.length, 0);
+
+      await setBalance(400);
+      await waitFor(() => notifications.length >= 1);
+      assert.equal(notifications[0].level, "warning");
+      assert.equal(notifications[0].data.threshold, 500);
+    });
+
+    it("sends the critical alert at 100, then a lower threshold's own warning", async () => {
+      await setAlert(50);
+      notifications.length = 0;
+      await setBalance(80);
+      await waitFor(() => notifications.length >= 1);
+      assert.equal(notifications[0].level, "error");
+      assert.equal(notifications[0].data.threshold, 100);
+
+      // exactly at the threshold counts as reaching it
+      notifications.length = 0;
+      await setBalance(50);
+      await waitFor(() => notifications.length >= 1);
+      assert.equal(notifications[0].level, "warning");
+      assert.equal(notifications[0].data.threshold, 50);
+    });
+
+    it("says so when the balance is already below the threshold", async () => {
+      const result = await setAlert(6000);
+      assert.match(textOf(result), /balance \(5,000\) is already/);
+    });
+
+    it("rejects a missing or negative threshold and keeps the old one", async () => {
+      for (const args of [{}, { threshold: -1 }, { threshold: "500" }]) {
+        const result = await client.callTool({
+          name: "set_credit_alert",
+          arguments: args,
+        });
+        assert.equal(result.isError, true, JSON.stringify(args));
+      }
+      const status = await client.callTool({
+        name: "check_credits",
+        arguments: {},
+      });
+      assert.match(textOf(status), /Alert threshold: 1,000 credits/);
+    });
   });
 
   it("search_tweets formats tweet results", async () => {
@@ -656,7 +748,11 @@ describe("mcp server (api-key mode)", () => {
     await client.callTool({ name: "check_credits", arguments: {} });
     await waitFor(() => notifications.length >= 1);
     assert.equal(notifications[0].level, "warning");
-    assert.deepEqual(notifications[0].data, { credits: 800, threshold: 1000 });
+    assert.deepEqual(notifications[0].data, {
+      message: "⚠️ Low credits: 800 remaining. Consider purchasing more.",
+      credits: 800,
+      threshold: 1000,
+    });
 
     // a further drop below the same threshold → no repeat warning
     notifications.length = 0;
@@ -670,7 +766,9 @@ describe("mcp server (api-key mode)", () => {
     await client.callTool({ name: "check_credits", arguments: {} });
     await waitFor(() => notifications.length >= 1);
     assert.equal(notifications[0].level, "error");
-    assert.deepEqual(notifications[0].data, { credits: 50, threshold: 100 });
+    assert.match(notifications[0].data.message, /CRITICAL: Only 50 Bluepages/);
+    assert.equal(notifications[0].data.credits, 50);
+    assert.equal(notifications[0].data.threshold, 100);
 
     // recover, then plunge past BOTH thresholds → critical only, not low
     api.credits = 5000;
